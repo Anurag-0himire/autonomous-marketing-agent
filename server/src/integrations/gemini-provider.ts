@@ -7,8 +7,22 @@ export type GeminiFailureKind =
   | "not_configured"
   | "rate_limited"
   | "invalid_response"
+  | "incomplete_response"
   | "provider_rejected"
   | "network_failure";
+
+export type GeminiCompletionStatus =
+  | "in_progress"
+  | "requires_action"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "incomplete"
+  | "budget_exceeded"
+  | "queued"
+  | "idle"
+  | "requires_continuation"
+  | "unknown";
 
 export interface GeminiTokenUsage {
   inputTokens?: number;
@@ -31,6 +45,7 @@ export interface GeminiTextRequest {
 export interface GeminiTextResult extends GeminiTokenUsage {
   text: string;
   model: string;
+  completionStatus?: GeminiCompletionStatus;
 }
 
 interface GeminiProviderConfig {
@@ -55,6 +70,7 @@ export class GeminiProviderError extends Error {
     public readonly kind: GeminiFailureKind,
     public readonly usage?: GeminiTokenUsage,
     public readonly providerStatus?: number,
+    public readonly completionStatus?: GeminiCompletionStatus,
   ) {
     super("Gemini text generation failed.");
     this.name = "GeminiProviderError";
@@ -78,6 +94,24 @@ function tokenUsage(value: unknown): GeminiTokenUsage {
     ...(inputTokens === undefined ? {} : { inputTokens }),
     ...(outputTokens === undefined ? {} : { outputTokens }),
   };
+}
+
+function completionStatus(value: unknown): GeminiCompletionStatus {
+  const statuses: GeminiCompletionStatus[] = [
+    "in_progress",
+    "requires_action",
+    "completed",
+    "failed",
+    "cancelled",
+    "incomplete",
+    "budget_exceeded",
+    "queued",
+    "idle",
+    "requires_continuation",
+  ];
+  return typeof value === "string" && statuses.includes(value as GeminiCompletionStatus)
+    ? (value as GeminiCompletionStatus)
+    : "unknown";
 }
 
 function statusCodeFrom(error: unknown): number | undefined {
@@ -125,11 +159,15 @@ async function executeWithGoogleSdk(
     { timeout_ms: config.timeoutMs },
   );
   const usage = tokenUsage(response.usage);
+  const status = completionStatus(response.status);
+  if (status !== "completed") {
+    throw new GeminiProviderError("incomplete_response", usage, undefined, status);
+  }
   const text = response.output_text;
   if (typeof text !== "string" || text.trim().length === 0) {
     throw new GeminiProviderError("invalid_response", usage);
   }
-  return { text, model: config.model, ...usage };
+  return { text, model: config.model, completionStatus: status, ...usage };
 }
 
 export class GeminiProviderAdapter {
@@ -161,6 +199,21 @@ export class GeminiProviderAdapter {
     const timeoutMs = this.config.timeoutMs ?? REQUEST_TIMEOUT_MS;
     try {
       const result = await this.executor({ apiKey, model, timeoutMs }, request);
+      if (result.completionStatus && result.completionStatus !== "completed") {
+        throw new GeminiProviderError(
+          "incomplete_response",
+          {
+            ...(tokenCount(result.inputTokens) === undefined
+              ? {}
+              : { inputTokens: tokenCount(result.inputTokens) }),
+            ...(tokenCount(result.outputTokens) === undefined
+              ? {}
+              : { outputTokens: tokenCount(result.outputTokens) }),
+          },
+          undefined,
+          result.completionStatus,
+        );
+      }
       if (typeof result.text !== "string" || result.text.trim().length === 0) {
         throw new GeminiProviderError("invalid_response", {
           ...(tokenCount(result.inputTokens) === undefined

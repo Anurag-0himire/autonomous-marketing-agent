@@ -83,6 +83,68 @@ export interface AiGenerationResult {
   };
 }
 
+export type CampaignDayStatus = "draft" | "ready";
+
+export interface CampaignDay {
+  id: string;
+  dayNumber: number;
+  date: string;
+  objective: string;
+  topic: string;
+  creativeBrief: string;
+  posterPrompt: string;
+  caption: string;
+  hashtags: string[];
+  platform: string;
+  suggestedPublishingTime: string;
+  status: CampaignDayStatus;
+}
+
+export interface Campaign {
+  id: string;
+  companyId: string;
+  title: string;
+  objective: string;
+  brief: string;
+  startDate: string;
+  endDate: string;
+  timeZone: string;
+  generationState: "ready";
+  days: CampaignDay[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CampaignListResult {
+  items: Campaign[];
+  nextCursor?: string;
+}
+
+export interface CampaignCreateInput {
+  title: string;
+  objective: string;
+  brief: string;
+  startDate: string;
+}
+
+export interface CampaignUpdateInput {
+  title?: string;
+  objective?: string;
+  brief?: string;
+}
+
+export interface CampaignDayUpdateInput {
+  objective?: string;
+  topic?: string;
+  creativeBrief?: string;
+  posterPrompt?: string;
+  caption?: string;
+  hashtags?: string[];
+  platform?: string;
+  suggestedPublishingTime?: string;
+  status?: CampaignDayStatus;
+}
+
 export type BrandProfileInput = Omit<
   BrandProfile,
   "id" | "companyId" | "createdAt" | "updatedAt"
@@ -334,6 +396,87 @@ function parseBrandProfile(value: unknown): BrandProfile | null {
     websiteUrl: value.websiteUrl,
     contactEmail: value.contactEmail,
     contactPhone: value.contactPhone,
+    createdAt: value.createdAt,
+    updatedAt: value.updatedAt,
+  };
+}
+
+function parseCampaignDay(value: unknown): CampaignDay | null {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    typeof value.dayNumber !== "number" ||
+    !Number.isInteger(value.dayNumber) ||
+    value.dayNumber < 1 ||
+    value.dayNumber > 7 ||
+    typeof value.date !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(value.date) ||
+    typeof value.objective !== "string" ||
+    typeof value.topic !== "string" ||
+    typeof value.creativeBrief !== "string" ||
+    typeof value.posterPrompt !== "string" ||
+    typeof value.caption !== "string" ||
+    !Array.isArray(value.hashtags) ||
+    !value.hashtags.every((tag) => typeof tag === "string") ||
+    typeof value.platform !== "string" ||
+    typeof value.suggestedPublishingTime !== "string" ||
+    !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value.suggestedPublishingTime) ||
+    (value.status !== "draft" && value.status !== "ready")
+  ) {
+    return null;
+  }
+  return {
+    id: value.id,
+    dayNumber: value.dayNumber,
+    date: value.date,
+    objective: value.objective,
+    topic: value.topic,
+    creativeBrief: value.creativeBrief,
+    posterPrompt: value.posterPrompt,
+    caption: value.caption,
+    hashtags: value.hashtags,
+    platform: value.platform,
+    suggestedPublishingTime: value.suggestedPublishingTime,
+    status: value.status,
+  };
+}
+
+function parseCampaign(value: unknown): Campaign | null {
+  if (
+    !isRecord(value) ||
+    typeof value.id !== "string" ||
+    typeof value.companyId !== "string" ||
+    typeof value.title !== "string" ||
+    typeof value.objective !== "string" ||
+    typeof value.brief !== "string" ||
+    typeof value.startDate !== "string" ||
+    typeof value.endDate !== "string" ||
+    typeof value.timeZone !== "string" ||
+    value.generationState !== "ready" ||
+    !Array.isArray(value.days) ||
+    value.days.length !== 7 ||
+    typeof value.createdAt !== "string" ||
+    typeof value.updatedAt !== "string"
+  ) {
+    return null;
+  }
+  const days = value.days.map(parseCampaignDay);
+  if (days.some((day) => day === null)) return null;
+  const dayNumbers = days.map((day) => day!.dayNumber);
+  if (new Set(dayNumbers).size !== 7 || ![1, 2, 3, 4, 5, 6, 7].every((n) => dayNumbers.includes(n))) {
+    return null;
+  }
+  return {
+    id: value.id,
+    companyId: value.companyId,
+    title: value.title,
+    objective: value.objective,
+    brief: value.brief,
+    startDate: value.startDate,
+    endDate: value.endDate,
+    timeZone: value.timeZone,
+    generationState: "ready",
+    days: days as CampaignDay[],
     createdAt: value.createdAt,
     updatedAt: value.updatedAt,
   };
@@ -714,6 +857,127 @@ export async function generateCompanyAiTest(
       ...(outputTokens === undefined ? {} : { outputTokens }),
     },
   };
+}
+
+function campaignPath(companyId: string, suffix = ""): string {
+  return `companies/${encodeURIComponent(companyId)}/campaigns${suffix}`;
+}
+
+export async function listCompanyCampaigns(
+  companyId: string,
+  options: { limit?: number; cursor?: string } = {},
+  signal?: AbortSignal,
+): Promise<CampaignListResult> {
+  const params = new URLSearchParams();
+  if (options.limit !== undefined) params.set("limit", String(options.limit));
+  if (options.cursor) params.set("cursor", options.cursor);
+  const query = params.size > 0 ? `?${params.toString()}` : "";
+  const value: unknown = await apiRequest(`${campaignPath(companyId)}${query}`, {}, signal);
+  if (!isRecord(value) || !Array.isArray(value.items)) {
+    throw new Error("The API returned an invalid campaign list.");
+  }
+  const items = value.items.map(parseCampaign);
+  if (items.some((campaign) => campaign === null || campaign.companyId !== companyId)) {
+    throw new Error("The API returned an invalid campaign record.");
+  }
+  if (value.nextCursor !== undefined && typeof value.nextCursor !== "string") {
+    throw new Error("The API returned an invalid campaign cursor.");
+  }
+  return {
+    items: items as Campaign[],
+    ...(typeof value.nextCursor === "string" ? { nextCursor: value.nextCursor } : {}),
+  };
+}
+
+export async function createCompanyCampaign(
+  companyId: string,
+  input: CampaignCreateInput,
+  operationId: string,
+): Promise<Campaign> {
+  const value: unknown = await apiRequest(campaignPath(companyId), {
+    method: "POST",
+    headers: { "Idempotency-Key": operationId },
+    body: JSON.stringify(input),
+  });
+  const campaign = parseCampaign(value);
+  if (!campaign || campaign.companyId !== companyId) {
+    throw new Error("The API returned an invalid campaign.");
+  }
+  return campaign;
+}
+
+export async function getCompanyCampaign(
+  companyId: string,
+  campaignId: string,
+  signal?: AbortSignal,
+): Promise<Campaign> {
+  const value: unknown = await apiRequest(
+    campaignPath(companyId, `/${encodeURIComponent(campaignId)}`),
+    {},
+    signal,
+  );
+  const campaign = parseCampaign(value);
+  if (!campaign || campaign.companyId !== companyId) {
+    throw new Error("The API returned an invalid campaign.");
+  }
+  return campaign;
+}
+
+export async function updateCompanyCampaign(
+  companyId: string,
+  campaignId: string,
+  input: CampaignUpdateInput,
+): Promise<Campaign> {
+  const value: unknown = await apiRequest(
+    campaignPath(companyId, `/${encodeURIComponent(campaignId)}`),
+    { method: "PATCH", body: JSON.stringify(input) },
+  );
+  const campaign = parseCampaign(value);
+  if (!campaign || campaign.companyId !== companyId) {
+    throw new Error("The API returned an invalid campaign.");
+  }
+  return campaign;
+}
+
+export async function updateCompanyCampaignDay(
+  companyId: string,
+  campaignId: string,
+  dayId: string,
+  input: CampaignDayUpdateInput,
+): Promise<Campaign> {
+  const value: unknown = await apiRequest(
+    campaignPath(companyId, `/${encodeURIComponent(campaignId)}/days/${encodeURIComponent(dayId)}`),
+    { method: "PATCH", body: JSON.stringify(input) },
+  );
+  const campaign = parseCampaign(value);
+  if (!campaign || campaign.companyId !== companyId) {
+    throw new Error("The API returned an invalid campaign.");
+  }
+  return campaign;
+}
+
+export async function regenerateCompanyCampaignDay(
+  companyId: string,
+  campaignId: string,
+  dayId: string,
+  operationId: string,
+): Promise<Campaign> {
+  const value: unknown = await apiRequest(
+    campaignPath(
+      companyId,
+      `/${encodeURIComponent(campaignId)}/days/${encodeURIComponent(dayId)}/regenerate`,
+    ),
+    {
+      method: "POST",
+      headers: { "Idempotency-Key": operationId },
+      body: JSON.stringify({}),
+    },
+  );
+  const campaign = parseCampaign(value);
+  if (!campaign || campaign.companyId !== companyId) {
+    throw new Error("The API returned an invalid campaign.");
+  }
+  return campaign;
 }
 
 export async function getCompanyContext(

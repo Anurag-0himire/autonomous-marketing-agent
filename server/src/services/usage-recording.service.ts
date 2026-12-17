@@ -27,6 +27,21 @@ const metadataSchema = z
     modelVersion: metadataStringSchema.optional(),
     region: metadataStringSchema.optional(),
     httpStatus: z.number().int().min(100).max(599).optional(),
+    completionStatus: z
+      .enum([
+        "in_progress",
+        "requires_action",
+        "completed",
+        "failed",
+        "cancelled",
+        "incomplete",
+        "budget_exceeded",
+        "queued",
+        "idle",
+        "requires_continuation",
+        "unknown",
+      ])
+      .optional(),
     retryCount: z.number().int().min(0).max(100).optional(),
     durationMs: z.number().finite().min(0).max(86_400_000).optional(),
     imageCount: z.number().int().min(0).max(1_000_000).optional(),

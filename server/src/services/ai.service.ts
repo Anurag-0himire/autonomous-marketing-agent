@@ -6,6 +6,7 @@ import {
   geminiProvider,
   GeminiProviderError,
   type GeminiProviderAdapter,
+  type GeminiCompletionStatus,
   type GeminiTokenUsage,
 } from "../integrations/gemini-provider";
 import { UsageEventModel } from "../models/usage-event.model";
@@ -62,6 +63,7 @@ const companyTestRequestSchema = z
 export interface AiTextResult extends GeminiTokenUsage {
   text: string;
   model: string;
+  completionStatus?: GeminiCompletionStatus;
 }
 
 export class AiGenerationError extends AppError {
@@ -72,6 +74,7 @@ export class AiGenerationError extends AppError {
     public readonly usage?: GeminiTokenUsage,
     public readonly providerStatus?: number,
     public readonly requestAttempted = true,
+    public readonly completionStatus?: GeminiCompletionStatus,
   ) {
     super(statusCode, code, message);
     this.name = "AiGenerationError";
@@ -104,6 +107,16 @@ function mapProviderError(error: GeminiProviderError): AiGenerationError {
         "The AI provider returned an invalid response.",
         error.usage,
         error.providerStatus,
+      );
+    case "incomplete_response":
+      return new AiGenerationError(
+        502,
+        "ai_incomplete_response",
+        "The AI provider stopped before completing the response. Please retry generation.",
+        error.usage,
+        error.providerStatus,
+        true,
+        error.completionStatus,
       );
     case "provider_rejected":
       return new AiGenerationError(
@@ -270,6 +283,9 @@ export class AiService {
               model,
               durationMs: Date.now() - startedAt,
               ...(error.providerStatus === undefined ? {} : { httpStatus: error.providerStatus }),
+              ...(error.completionStatus === undefined
+                ? {}
+                : { completionStatus: error.completionStatus }),
             },
           },
           { pricingRules: canPriceUsage(usage) ? configuredProviderPricing : [] },
@@ -288,7 +304,13 @@ export class AiService {
         operationId,
         ...(result.inputTokens === undefined ? {} : { inputTokens: result.inputTokens }),
         ...(result.outputTokens === undefined ? {} : { outputTokens: result.outputTokens }),
-        metadata: { model: result.model, durationMs: Date.now() - startedAt },
+        metadata: {
+          model: result.model,
+          durationMs: Date.now() - startedAt,
+          ...(result.completionStatus === undefined
+            ? {}
+            : { completionStatus: result.completionStatus }),
+        },
       },
       {
         pricingRules: canPriceUsage(result) ? configuredProviderPricing : [],

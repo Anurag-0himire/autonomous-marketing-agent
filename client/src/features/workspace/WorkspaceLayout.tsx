@@ -37,6 +37,7 @@ const agencyNavigation: NavigationItem[] = [
 
 const clientNavigation: NavigationItem[] = [
   { id: "dashboard", label: "Dashboard", permission: "company:view" },
+  { id: "campaigns", label: "Campaign Planner", permission: "resources:read" },
   { id: "ai-content-studio", label: "AI Content Studio", permission: "resources:read" },
   { id: "approvals", label: "Approval Centre", permission: "resources:read" },
   { id: "content-calendar", label: "Content Calendar", permission: "resources:read" },

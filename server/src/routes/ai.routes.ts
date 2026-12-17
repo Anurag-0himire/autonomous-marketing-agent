@@ -1,7 +1,8 @@
 import { Router } from "express";
-import { rateLimit } from "express-rate-limit";
+import type { RequestHandler } from "express";
 import { z } from "zod";
 import { loadCompanyContext } from "../middleware/company-context";
+import { createAiGenerationRateLimit } from "../middleware/ai-generation-rate-limit";
 import { AiService, aiService } from "../services/ai.service";
 import { AppError } from "../shared/errors";
 import { asyncRoute } from "../shared/async-route";
@@ -14,31 +15,18 @@ const operationIdSchema = z
 
 export interface AiRouteOptions {
   aiService?: AiService;
+  generationRateLimit?: RequestHandler;
   enableRateLimit?: boolean;
 }
 
 export function registerAiRoutes(router: Router, options: AiRouteOptions = {}): void {
-  const generationRateLimit = options.enableRateLimit === false
-    ? undefined
-    : rateLimit({
-        windowMs: 60_000,
-        limit: 10,
-        standardHeaders: true,
-        legacyHeaders: false,
-        handler: (_request, response) => {
-          response.status(429).json({
-            error: {
-              code: "ai_rate_limited",
-              message: "Too many AI generation requests. Please try again later.",
-            },
-          });
-        },
-      });
+  const generationRateLimit =
+    options.generationRateLimit ?? createAiGenerationRateLimit(options.enableRateLimit !== false);
 
   router.post(
     "/:companyId/ai/generate-test",
     loadCompanyContext("resources:write"),
-    ...(generationRateLimit ? [generationRateLimit] : []),
+    generationRateLimit,
     asyncRoute(async (request, response) => {
       const body = requestSchema.safeParse(request.body);
       if (!body.success) {

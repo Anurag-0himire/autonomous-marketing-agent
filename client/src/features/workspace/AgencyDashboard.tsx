@@ -10,6 +10,7 @@ import { UsageReportDetails, formatUsageCosts } from "./UsageReportDetails";
 import { useCompanyUsage } from "./useCompanyUsage";
 import { ClientManagementPage } from "./ClientManagementPage";
 import { BrandProfilePage } from "./BrandProfilePage";
+import { CampaignPlannerPage } from "./CampaignPlannerPage";
 
 interface AgencyDashboardProps {
   context: CompanyContext;
@@ -262,6 +263,9 @@ export function AgencyDashboard({
     }
     if (activeSection === "brand-settings") {
       return <BrandProfilePage context={context} />;
+    }
+    if (activeSection === "campaigns") {
+      return <CampaignPlannerPage context={context} />;
     }
     if (activeSection === "api-usage") {
       return (

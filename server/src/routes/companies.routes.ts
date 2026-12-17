@@ -25,6 +25,9 @@ import { AppError } from "../shared/errors";
 import { registerBrandProfileRoutes } from "./brand-profile.routes";
 import { registerAiRoutes } from "./ai.routes";
 import { aiService, type AiService } from "../services/ai.service";
+import { registerCampaignRoutes } from "./campaign.routes";
+import { CampaignService } from "../services/campaign.service";
+import { createAiGenerationRateLimit } from "../middleware/ai-generation-rate-limit";
 
 export function createCompaniesRouter(
   verifyToken: TokenVerifier,
@@ -32,6 +35,8 @@ export function createCompaniesRouter(
 ) {
   const router = Router();
   const authenticate = createAuthenticationMiddleware(verifyToken);
+  const generationRateLimit = createAiGenerationRateLimit(options.enableAiRateLimit !== false);
+  const configuredAiService = options.aiService ?? aiService;
 
   router.use(authenticate);
 
@@ -104,9 +109,10 @@ export function createCompaniesRouter(
 
   registerUsageRoutes(router);
   registerBrandProfileRoutes(router);
-  registerAiRoutes(router, {
-    aiService: options.aiService ?? aiService,
-    enableRateLimit: options.enableAiRateLimit,
+  registerAiRoutes(router, { aiService: configuredAiService, generationRateLimit });
+  registerCampaignRoutes(router, {
+    campaignService: new CampaignService(configuredAiService),
+    generationRateLimit,
   });
 
   router.patch(

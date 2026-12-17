@@ -5,6 +5,7 @@ import { UsageReportDetails, formatUsageCosts } from "./UsageReportDetails";
 import { useCompanyUsage } from "./useCompanyUsage";
 import { BrandProfilePage } from "./BrandProfilePage";
 import { AiContentStudioPage } from "./AiContentStudioPage";
+import { CampaignPlannerPage } from "./CampaignPlannerPage";
 
 interface ClientDashboardProps {
   context: CompanyContext;
@@ -13,6 +14,7 @@ interface ClientDashboardProps {
 }
 
 const sectionTitles: Record<string, string> = {
+  campaigns: "Campaign Planner",
   "ai-content-studio": "AI Content Studio",
   approvals: "Approval Centre",
   "content-calendar": "Content Calendar",
@@ -56,6 +58,9 @@ export function ClientDashboard({
     }
     if (activeSection === "ai-content-studio") {
       return <AiContentStudioPage context={context} />;
+    }
+    if (activeSection === "campaigns") {
+      return <CampaignPlannerPage context={context} />;
     }
     return (
       <>

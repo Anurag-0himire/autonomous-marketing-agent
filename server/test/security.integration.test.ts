@@ -13,6 +13,8 @@ import {
 import { AgencyClientAccessModel } from "../src/models/agency-client-access.model";
 import { AuditLogModel } from "../src/models/audit-log.model";
 import { BrandProfileModel } from "../src/models/brand-profile.model";
+import { CampaignModel } from "../src/models/campaign.model";
+import { CampaignOperationModel } from "../src/models/campaign-operation.model";
 import { CompanyMembershipModel } from "../src/models/company-membership.model";
 import { CompanyModel } from "../src/models/company.model";
 import { UsageEventModel } from "../src/models/usage-event.model";
@@ -22,6 +24,7 @@ import {
   GeminiProviderAdapter,
   GeminiProviderError,
   type GeminiExecutor,
+  type GeminiTextRequest,
 } from "../src/integrations/gemini-provider";
 import { AiService } from "../src/services/ai.service";
 import { writeAuditEvent } from "../src/services/audit.service";
@@ -74,6 +77,35 @@ function createAiTestApp(executor: GeminiExecutor) {
   });
 }
 
+function validCampaignOutput() {
+  return JSON.stringify({
+    days: Array.from({ length: 7 }, (_, index) => ({
+      dayNumber: index + 1,
+      objective: `Objective ${index + 1}`,
+      topic: `Topic ${index + 1}`,
+      creativeBrief: `A concise creative brief for day ${index + 1}.`,
+      posterPrompt: `A brand-aware visual prompt for day ${index + 1}.`,
+      caption: `A short caption for day ${index + 1}.`,
+      hashtags: [`#AgentX${index + 1}`],
+      platform: "Instagram",
+      suggestedPublishingTime: "09:30",
+    })),
+  });
+}
+
+function validGeneratedDayOutput() {
+  return JSON.stringify({
+    objective: "Refresh the launch message.",
+    topic: "A new product feature",
+    creativeBrief: "Highlight one verified product benefit with a clear visual hierarchy.",
+    posterPrompt: "Create a clean branded product poster with readable negative space.",
+    caption: "Discover a helpful feature designed for your daily workflow.",
+    hashtags: ["#ProductUpdate", "#Brand"],
+    platform: "Instagram",
+    suggestedPublishingTime: "10:15",
+  });
+}
+
 let mongoServer: MongoMemoryServer;
 
 async function clearDatabase() {
@@ -81,6 +113,8 @@ async function clearDatabase() {
     AgencyClientAccessModel.deleteMany({}),
     AuditLogModel.deleteMany({}),
     BrandProfileModel.deleteMany({}),
+    CampaignOperationModel.deleteMany({}),
+    CampaignModel.deleteMany({}),
     CompanyMembershipModel.deleteMany({}),
     CompanyModel.deleteMany({}),
     UserModel.deleteMany({}),
@@ -839,6 +873,7 @@ test("Gemini adapter requires server configuration and normalizes provider respo
         model: "ignored-response-model",
         inputTokens: 12,
         outputTokens: 7,
+        completionStatus: "completed",
       };
     },
   );
@@ -851,6 +886,7 @@ test("Gemini adapter requires server configuration and normalizes provider respo
   assert.equal(result.model, "configured-test-model");
   assert.equal(result.inputTokens, 12);
   assert.equal(result.outputTokens, 7);
+  assert.equal(result.completionStatus, "completed");
 
   const invalidResponseAdapter = new GeminiProviderAdapter(
     { apiKey: "test-only-key", model: "configured-test-model" },
@@ -1061,6 +1097,739 @@ test("AI request validation, missing brand profiles, and failed provider calls a
   assert.equal(failedUsage.status, "failed");
   assert.equal(failedUsage.requestCount, 1);
   assert.equal(failedUsage.providerCost, undefined);
+});
+
+test("campaigns generate seven validated days, persist per tenant, and support CRUD", async () => {
+  const { admin, clientAUser, clientBUser, agency, clientA, clientB } = await seedTenants();
+  await BrandProfileModel.create({
+    companyId: clientA._id,
+    businessName: "Client A Campaign Brand",
+    industry: "Retail",
+    preferredPlatforms: ["Instagram"],
+  });
+  await BrandProfileModel.create({
+    companyId: clientB._id,
+    businessName: "Client B Private Campaign Brand",
+    industry: "Finance",
+  });
+  let providerCalls = 0;
+  const providerPrompts: string[] = [];
+  const providerRequests: GeminiTextRequest[] = [];
+  const testApp = createAiTestApp(async (_config, providerRequest) => {
+    providerCalls += 1;
+    providerPrompts.push(providerRequest.userPrompt);
+    providerRequests.push(providerRequest);
+    return {
+      text: validCampaignOutput(),
+      model: "test-campaign-model",
+      inputTokens: 120,
+      outputTokens: 500,
+    };
+  });
+  const input = {
+    title: "Spring launch",
+    objective: "Introduce the new product line to local customers.",
+    brief: "Keep copy concise and use the saved brand voice.",
+    startDate: "2026-03-04",
+  };
+  const created = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000101")
+    .send(input)
+    .expect(201);
+
+  const campaign = created.body.data;
+  assert.equal(campaign.companyId, clientA.id);
+  assert.equal(campaign.generationState, "ready");
+  assert.equal(campaign.days.length, 7);
+  assert.equal(campaign.startDate, "2026-03-04");
+  assert.equal(campaign.endDate, "2026-03-10");
+  assert.equal(campaign.timeZone, "America/Los_Angeles");
+  assert.deepEqual(campaign.days.map((day: { dayNumber: number }) => day.dayNumber), [1, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(campaign.days.map((day: { date: string }) => day.date), [
+    "2026-03-04",
+    "2026-03-05",
+    "2026-03-06",
+    "2026-03-07",
+    "2026-03-08",
+    "2026-03-09",
+    "2026-03-10",
+  ]);
+  assert.ok(campaign.days.every((day: { status: string }) => day.status === "draft"));
+  assert.equal(providerCalls, 1);
+  assert.match(providerPrompts[0]!, /Client A Campaign Brand/);
+  assert.doesNotMatch(providerPrompts[0]!, /Client B Private Campaign Brand/);
+  assert.match(providerPrompts[0]!, /exactly 7 entries/);
+  assert.match(providerPrompts[0]!, /dayNumber.*1 through 7.*exactly once/);
+  assert.match(providerPrompts[0]!, /#hashtag/);
+  assert.match(providerPrompts[0]!, /HH:mm/);
+  const structuredSchema = providerRequests[0]!.responseFormat!.schema;
+  const rootProperties = structuredSchema.properties as Record<string, unknown>;
+  const daysSchema = rootProperties.days as Record<string, unknown>;
+  const daySchema = daysSchema.items as Record<string, unknown>;
+  const dayProperties = daySchema.properties as Record<string, Record<string, unknown>>;
+  const hashtagsSchema = dayProperties.hashtags!;
+  const hashtagSchema = dayProperties.hashtags!.items as Record<string, unknown>;
+  assert.equal(daysSchema.minItems, 7);
+  assert.equal(daysSchema.maxItems, 7);
+  assert.equal(structuredSchema.additionalProperties, false);
+  assert.equal(daySchema.additionalProperties, false);
+  assert.deepEqual(daySchema.required, [
+    "dayNumber",
+    "objective",
+    "topic",
+    "creativeBrief",
+    "posterPrompt",
+    "caption",
+    "hashtags",
+    "platform",
+    "suggestedPublishingTime",
+  ]);
+  assert.equal(dayProperties.dayNumber!.minimum, 1);
+  assert.equal(dayProperties.dayNumber!.maximum, 7);
+  assert.equal(dayProperties.objective!.minLength, 1);
+  assert.equal(dayProperties.objective!.maxLength, 240);
+  assert.equal(dayProperties.topic!.maxLength, 240);
+  assert.equal(dayProperties.creativeBrief!.maxLength, 1200);
+  assert.equal(dayProperties.posterPrompt!.maxLength, 1200);
+  assert.equal(dayProperties.caption!.maxLength, 3000);
+  assert.equal(dayProperties.platform!.minLength, 1);
+  assert.equal(dayProperties.platform!.maxLength, 80);
+  assert.equal(hashtagsSchema.maxItems, 15);
+  assert.equal(hashtagSchema.minLength, 2);
+  assert.equal(hashtagSchema.maxLength, 60);
+  assert.equal(
+    hashtagSchema.pattern,
+    /^#[\p{L}\p{N}_]+$/u.source,
+  );
+  assert.equal(
+    (dayProperties.suggestedPublishingTime as Record<string, unknown>).pattern,
+    /^(?:[01]\d|2[0-3]):[0-5]\d$/u.source,
+  );
+  assert.equal(
+    await UsageEventModel.countDocuments({
+      companyId: clientA._id,
+      operationId: "campaign-plan:00000000-0000-4000-8000-000000000101",
+      status: "succeeded",
+    }),
+    1,
+  );
+  assert.equal(
+    await AuditLogModel.countDocuments({
+      companyId: clientA._id,
+      action: "campaign_created",
+      resourceId: campaign.id,
+    }),
+    1,
+  );
+
+  const duplicate = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000101")
+    .send(input)
+    .expect(200);
+  assert.equal(duplicate.body.data.id, campaign.id);
+  assert.equal(providerCalls, 1);
+
+  await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000101")
+    .send({ ...input, title: "Different input" })
+    .expect(409);
+
+  const list = await request(testApp)
+    .get(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .expect(200);
+  assert.equal(list.body.data.items.length, 1);
+  assert.equal(list.body.data.items[0].id, campaign.id);
+
+  const detail = await request(testApp)
+    .get(`/api/companies/${clientA.id}/campaigns/${campaign.id}`)
+    .set("Authorization", "Bearer client-a-token")
+    .expect(200);
+  assert.equal(detail.body.data.days.length, 7);
+
+  const updatedCampaign = await request(testApp)
+    .patch(`/api/companies/${clientA.id}/campaigns/${campaign.id}`)
+    .set("Authorization", "Bearer client-a-token")
+    .send({ title: "Spring launch updated" })
+    .expect(200);
+  assert.equal(updatedCampaign.body.data.title, "Spring launch updated");
+  assert.equal(
+    await AuditLogModel.countDocuments({
+      companyId: clientA._id,
+      action: "campaign_updated",
+      resourceId: campaign.id,
+    }),
+    1,
+  );
+
+  const dayId = campaign.days[0].id;
+  const updatedDay = await request(testApp)
+    .patch(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${dayId}`)
+    .set("Authorization", "Bearer client-a-token")
+    .send({ caption: "Manually edited caption.", status: "ready" })
+    .expect(200);
+  assert.equal(updatedDay.body.data.days[0].caption, "Manually edited caption.");
+  assert.equal(updatedDay.body.data.days[0].status, "ready");
+
+  await request(testApp)
+    .get(`/api/companies/${clientB.id}/campaigns/${campaign.id}`)
+    .set("Authorization", "Bearer client-b-token")
+    .expect(404);
+  await request(testApp)
+    .get(`/api/companies/${clientB.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .expect(404);
+  await request(testApp)
+    .get(`/api/companies/${agency.id}/campaigns/${campaign.id}`)
+    .set("Authorization", "Bearer client-a-token")
+    .expect(404);
+  await request(testApp)
+    .get(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer admin-token")
+    .expect(200);
+  await request(testApp)
+    .get(`/api/companies/${clientB.id}/campaigns`)
+    .set("Authorization", "Bearer admin-token")
+    .expect(404);
+  assert.ok(admin);
+  assert.ok(clientAUser);
+  assert.ok(clientBUser);
+});
+
+test("campaign generation rejects spoofed input and never persists invalid AI output", async () => {
+  const { clientA } = await seedTenants();
+  await BrandProfileModel.create({ companyId: clientA._id, businessName: "Client A Brand" });
+  let providerCalls = 0;
+  const testApp = createAiTestApp(async () => {
+    providerCalls += 1;
+    return {
+      text: JSON.stringify({ days: JSON.parse(validCampaignOutput()).days.slice(0, 6) }),
+      model: "test-campaign-model",
+      inputTokens: 80,
+      outputTokens: 350,
+    };
+  });
+  const input = {
+    title: "Invalid output test",
+    objective: "Test server-side response validation.",
+    startDate: "2026-03-04",
+  };
+  await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000102")
+    .send({ ...input, companyId: clientA.id })
+    .expect(400);
+  await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000110")
+    .send({ ...input, startDate: "2026-02-30" })
+    .expect(400);
+  assert.equal(providerCalls, 0);
+  assert.equal(await CampaignModel.countDocuments({}), 0);
+
+  const invalid = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000102")
+    .send(input);
+  assert.equal(invalid.status, 502, JSON.stringify(invalid.body));
+  assert.equal(invalid.body.error.code, "invalid_campaign_ai_output");
+  assert.equal(providerCalls, 1);
+  const failedCampaign = await CampaignModel.findOne({
+    companyId: clientA._id,
+    createOperationId: "00000000-0000-4000-8000-000000000102",
+  });
+  assert.ok(failedCampaign);
+  assert.equal(failedCampaign.generationState, "failed");
+  assert.equal(failedCampaign.days.length, 0);
+  assert.equal(
+    await CampaignModel.countDocuments({ companyId: clientA._id, generationState: "ready" }),
+    0,
+  );
+  assert.equal(
+    await UsageEventModel.countDocuments({
+      companyId: clientA._id,
+      operationId: "campaign-plan:00000000-0000-4000-8000-000000000102",
+    }),
+    1,
+  );
+  await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000102")
+    .send(input)
+    .expect(409);
+  assert.equal(providerCalls, 1);
+});
+
+test("campaign generation reports sanitized schema diagnostics and rejects invalid output", async () => {
+  const { clientA } = await seedTenants();
+  await BrandProfileModel.create({ companyId: clientA._id, businessName: "Client A Brand" });
+
+  const invalidCases = [
+    {
+      expectedDiagnostic: "days.0.suggestedPublishingTime (invalid_format)",
+      mutate: (days: Array<Record<string, unknown>>) => {
+        days[0]!.suggestedPublishingTime = "9:30 AM";
+      },
+    },
+    {
+      expectedDiagnostic: "days.0.hashtags.0 (invalid_format)",
+      mutate: (days: Array<Record<string, unknown>>) => {
+        days[0]!.hashtags = ["not-a-hashtag"];
+      },
+    },
+    {
+      expectedDiagnostic: "days.0.caption (invalid_type)",
+      mutate: (days: Array<Record<string, unknown>>) => {
+        delete days[0]!.caption;
+      },
+    },
+    {
+      expectedDiagnostic: "days.0.dayNumber (too_big)",
+      mutate: (days: Array<Record<string, unknown>>) => {
+        days[0]!.dayNumber = 8;
+      },
+    },
+    {
+      expectedDiagnostic: "days (custom)",
+      mutate: (days: Array<Record<string, unknown>>) => {
+        days[1]!.dayNumber = 1;
+      },
+    },
+  ];
+
+  let providerCalls = 0;
+  const testApp = createAiTestApp(async () => {
+    const { days } = JSON.parse(validCampaignOutput()) as {
+      days: Array<Record<string, unknown>>;
+    };
+    invalidCases[providerCalls]!.mutate(days);
+    providerCalls += 1;
+    return {
+      text: JSON.stringify({ days }),
+      model: "test-campaign-model",
+      inputTokens: 80,
+      outputTokens: 350,
+    };
+  });
+
+  for (const [index, invalidCase] of invalidCases.entries()) {
+    const key = `00000000-0000-4000-8000-${String(120 + index).padStart(12, "0")}`;
+    const response = await request(testApp)
+      .post(`/api/companies/${clientA.id}/campaigns`)
+      .set("Authorization", "Bearer client-a-token")
+      .set("Idempotency-Key", key)
+      .send({
+        title: `Invalid response ${index}`,
+        objective: "Verify strict AI output validation.",
+        startDate: "2026-03-04",
+      })
+      .expect(502);
+
+    assert.equal(response.body.error.code, "invalid_campaign_ai_output");
+    assert.ok(
+      response.body.error.message.includes(invalidCase.expectedDiagnostic),
+      response.body.error.message,
+    );
+    assert.doesNotMatch(response.body.error.message, /A short caption|not-a-hashtag/);
+
+    const failedCampaign = await CampaignModel.findOne({
+      companyId: clientA._id,
+      createOperationId: key,
+    });
+    assert.equal(failedCampaign?.generationState, "failed");
+    assert.equal(failedCampaign?.days.length, 0);
+  }
+  assert.equal(providerCalls, invalidCases.length);
+});
+
+test("campaign generation rejects incomplete Gemini responses without saving days", async () => {
+  const { clientA } = await seedTenants();
+  await BrandProfileModel.create({ companyId: clientA._id, businessName: "Client A Brand" });
+  const key = "00000000-0000-4000-8000-000000000125";
+  const testApp = createAiTestApp(async () => ({
+    text: validCampaignOutput(),
+    model: "test-campaign-model",
+    inputTokens: 80,
+    outputTokens: 350,
+    completionStatus: "incomplete",
+  }));
+
+  const response = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", key)
+    .send({
+      title: "Incomplete provider response",
+      objective: "Verify incomplete provider handling.",
+      startDate: "2026-03-04",
+    });
+
+  assert.equal(response.status, 502, JSON.stringify(response.body));
+  assert.equal(response.body.error.code, "ai_incomplete_response");
+  assert.equal(
+    response.body.error.message,
+    "The AI provider stopped before completing the response. Please retry generation.",
+  );
+  const usage = await UsageEventModel.findOne({
+    companyId: clientA._id,
+    operationId: `campaign-plan:${key}`,
+  });
+  assert.equal(usage?.status, "failed");
+  assert.equal(usage?.metadata.completionStatus, "incomplete");
+  const failedCampaign = await CampaignModel.findOne({
+    companyId: clientA._id,
+    createOperationId: key,
+  });
+  assert.equal(failedCampaign?.generationState, "failed");
+  assert.equal(failedCampaign?.days.length, 0);
+});
+
+test("campaign create idempotency serializes concurrent duplicate requests", async () => {
+  const { clientA } = await seedTenants();
+  await BrandProfileModel.create({ companyId: clientA._id, businessName: "Client A Brand" });
+  let providerCalls = 0;
+  let notifyProviderStarted!: () => void;
+  let releaseProvider!: () => void;
+  const providerStarted = new Promise<void>((resolve) => {
+    notifyProviderStarted = resolve;
+  });
+  const providerGate = new Promise<void>((resolve) => {
+    releaseProvider = resolve;
+  });
+  const testApp = createAiTestApp(async () => {
+    providerCalls += 1;
+    notifyProviderStarted();
+    await providerGate;
+    return { text: validCampaignOutput(), model: "test-campaign-model" };
+  });
+  const input = {
+    title: "Concurrent campaign",
+    objective: "Ensure duplicate requests do not duplicate generation.",
+    startDate: "2026-03-04",
+  };
+  const firstRequest = request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000103")
+    .send(input)
+    .then((response) => response);
+  await providerStarted;
+  const duplicate = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000103")
+    .send(input)
+    .expect(409);
+  assert.equal(duplicate.body.error.code, "campaign_generation_in_progress");
+  assert.equal(providerCalls, 1);
+  releaseProvider();
+  const first = await firstRequest;
+  assert.equal(first.status, 201);
+  assert.equal(first.body.data.days.length, 7);
+  assert.equal(providerCalls, 1);
+});
+
+test("campaign day regeneration is isolated, validated, and idempotent", async () => {
+  const { admin, clientA, clientB } = await seedTenants();
+  await BrandProfileModel.create({ companyId: clientA._id, businessName: "Client A Brand" });
+  let providerCalls = 0;
+  const testApp = createAiTestApp(async () => {
+    providerCalls += 1;
+    return {
+      text: providerCalls === 1
+        ? validCampaignOutput()
+        : providerCalls === 4
+          ? JSON.stringify({ caption: "Incomplete regeneration response." })
+          : validGeneratedDayOutput(),
+      model: "test-campaign-model",
+      inputTokens: 90,
+      outputTokens: 200,
+    };
+  });
+  const created = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000104")
+    .send({
+      title: "Regeneration test",
+      objective: "Regenerate one day without changing its date.",
+      startDate: "2026-03-04",
+    })
+    .expect(201);
+  const campaign = created.body.data;
+  const targetDay = campaign.days[2];
+  const key = "00000000-0000-4000-8000-000000000105";
+  const regenerated = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${targetDay.id}/regenerate`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", key)
+    .send({})
+    .expect(200);
+  const updatedDay = regenerated.body.data.days[2];
+  assert.equal(updatedDay.date, targetDay.date);
+  assert.equal(updatedDay.dayNumber, targetDay.dayNumber);
+  assert.equal(updatedDay.caption, "Discover a helpful feature designed for your daily workflow.");
+  assert.equal(updatedDay.status, "draft");
+  assert.equal(providerCalls, 2);
+  assert.equal(
+    await UsageEventModel.countDocuments({
+      companyId: clientA._id,
+      operationId: `campaign-day-regeneration:${key}`,
+      status: "succeeded",
+    }),
+    1,
+  );
+
+  const duplicate = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${targetDay.id}/regenerate`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", key)
+    .send({})
+    .expect(200);
+  assert.equal(duplicate.body.data.days[2].caption, updatedDay.caption);
+  assert.equal(providerCalls, 2);
+
+  await request(testApp)
+    .post(`/api/companies/${clientB.id}/campaigns/${campaign.id}/days/${targetDay.id}/regenerate`)
+    .set("Authorization", "Bearer client-b-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000106")
+    .send({})
+    .expect(403);
+  await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${targetDay.id}/regenerate`)
+    .set("Authorization", "Bearer admin-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000107")
+    .send({})
+    .expect(200);
+  await request(testApp)
+    .post(`/api/companies/${clientB.id}/campaigns/${campaign.id}/days/${targetDay.id}/regenerate`)
+    .set("Authorization", "Bearer admin-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000108")
+    .send({})
+    .expect(404);
+
+  const beforeInvalidRegeneration = await CampaignModel.findById(campaign.id);
+  const existingCaption = beforeInvalidRegeneration?.days[2]?.caption;
+  const invalidRegeneration = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${targetDay.id}/regenerate`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000109")
+    .send({});
+  assert.equal(invalidRegeneration.status, 502);
+  assert.equal(invalidRegeneration.body.error.code, "invalid_campaign_ai_output");
+  const afterInvalidRegeneration = await CampaignModel.findById(campaign.id);
+  assert.equal(afterInvalidRegeneration?.days[2]?.caption, existingCaption);
+  assert.equal(
+    (await CampaignOperationModel.findOne({
+      companyId: clientA._id,
+      operationId: "00000000-0000-4000-8000-000000000109",
+    }))?.status,
+    "failed",
+  );
+  await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${targetDay.id}/regenerate`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000109")
+    .send({})
+    .expect(409);
+  assert.ok(admin);
+});
+
+test("campaign day regeneration serializes duplicate in-flight requests", async () => {
+  const { clientA } = await seedTenants();
+  await BrandProfileModel.create({ companyId: clientA._id, businessName: "Client A Brand" });
+  let providerCalls = 0;
+  let notifyRegenerationStarted!: () => void;
+  let releaseRegeneration!: () => void;
+  const regenerationStarted = new Promise<void>((resolve) => {
+    notifyRegenerationStarted = resolve;
+  });
+  const regenerationGate = new Promise<void>((resolve) => {
+    releaseRegeneration = resolve;
+  });
+  const testApp = createAiTestApp(async () => {
+    providerCalls += 1;
+    if (providerCalls === 1) {
+      return { text: validCampaignOutput(), model: "test-campaign-model" };
+    }
+    notifyRegenerationStarted();
+    await regenerationGate;
+    return { text: validGeneratedDayOutput(), model: "test-campaign-model" };
+  });
+  const created = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000111")
+    .send({
+      title: "Concurrent day regeneration",
+      objective: "Ensure one provider request updates a day at a time.",
+      startDate: "2026-03-04",
+    })
+    .expect(201);
+  const campaign = created.body.data;
+  const day = campaign.days[0];
+  const key = "00000000-0000-4000-8000-000000000112";
+  const firstRequest = request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${day.id}/regenerate`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", key)
+    .send({})
+    .then((response) => response);
+  await regenerationStarted;
+
+  const sameKeyDuplicate = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${day.id}/regenerate`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", key)
+    .send({})
+    .expect(409);
+  assert.equal(sameKeyDuplicate.body.error.code, "campaign_day_regeneration_in_progress");
+  const differentKeyDuplicate = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${day.id}/regenerate`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000113")
+    .send({})
+    .expect(409);
+  assert.equal(differentKeyDuplicate.body.error.code, "campaign_day_regeneration_in_progress");
+  assert.equal(providerCalls, 2);
+
+  releaseRegeneration();
+  assert.equal((await firstRequest).status, 200);
+  await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${day.id}/regenerate`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", key)
+    .send({})
+    .expect(200);
+  assert.equal(providerCalls, 2);
+});
+
+test("expired campaign day generation reservations release their lock", async () => {
+  const { clientA } = await seedTenants();
+  await BrandProfileModel.create({ companyId: clientA._id, businessName: "Client A Brand" });
+  let providerCalls = 0;
+  const testApp = createAiTestApp(async () => {
+    providerCalls += 1;
+    return {
+      text: providerCalls === 1 ? validCampaignOutput() : validGeneratedDayOutput(),
+      model: "test-campaign-model",
+    };
+  });
+  const created = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000114")
+    .send({
+      title: "Expired reservation recovery",
+      objective: "Allow a new day generation after a crashed request.",
+      startDate: "2026-03-04",
+    })
+    .expect(201);
+  const campaign = created.body.data;
+  const day = campaign.days[0];
+  const staleOperationId = "00000000-0000-4000-8000-000000000115";
+  await CampaignOperationModel.create({
+    companyId: clientA._id,
+    campaignId: campaign.id,
+    dayId: day.id,
+    operationId: staleOperationId,
+    requestHash: "stale-test-request-hash",
+    status: "in_progress",
+    expiresAt: new Date(Date.now() - 1_000),
+  });
+
+  await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${day.id}/regenerate`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000116")
+    .send({})
+    .expect(200);
+  const staleOperation = await CampaignOperationModel.findOne({
+    companyId: clientA._id,
+    operationId: staleOperationId,
+  });
+  assert.equal(staleOperation?.status, "failed");
+  assert.equal(providerCalls, 2);
+});
+
+test("campaign permissions allow read-only listing but deny campaign writes", async () => {
+  const { clientB } = await seedTenants();
+  const testApp = createAiTestApp(async () => {
+    throw new Error("The AI provider must not run for denied campaign writes.");
+  });
+  await request(testApp)
+    .get(`/api/companies/${clientB.id}/campaigns`)
+    .set("Authorization", "Bearer client-b-token")
+    .expect(200);
+  const denied = await request(testApp)
+    .post(`/api/companies/${clientB.id}/campaigns`)
+    .set("Authorization", "Bearer client-b-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000109")
+    .send({
+      title: "Viewer attempt",
+      objective: "This must be denied.",
+      startDate: "2026-03-04",
+    })
+    .expect(403);
+  assert.equal(denied.body.error.code, "permission_denied");
+  assert.equal(await CampaignModel.countDocuments({}), 0);
+  assert.equal(await UsageEventModel.countDocuments({}), 0);
+});
+
+test("campaign generation and day regeneration share the AI request rate limit", async () => {
+  const { clientA } = await seedTenants();
+  await BrandProfileModel.create({ companyId: clientA._id, businessName: "Client A Brand" });
+  const testApp = createApp({
+    verifyToken,
+    bootstrapConfig: {
+      enabled: true,
+      agencyName: "Example Agency",
+      agencySlug: "example-agency",
+      ownerFirebaseUid: "agency-owner-uid",
+    },
+    aiService: new AiService(
+      new GeminiProviderAdapter(
+        { apiKey: "test-only-key", model: "test-gemini-model" },
+        async () => ({ text: validCampaignOutput(), model: "test-gemini-model" }),
+      ),
+    ),
+  });
+  for (let index = 0; index < 10; index += 1) {
+    await request(testApp)
+      .post(`/api/companies/${clientA.id}/campaigns`)
+      .set("Authorization", "Bearer client-a-token")
+      .set(
+        "Idempotency-Key",
+        `00000000-0000-4000-8000-${String(200 + index).padStart(12, "0")}`,
+      )
+      .send({
+        title: `Rate limit ${index}`,
+        objective: "Use a bounded number of generation requests.",
+        startDate: "2026-03-04",
+      })
+      .expect(201);
+  }
+  const limited = await request(testApp)
+    .post(`/api/companies/${clientA.id}/campaigns`)
+    .set("Authorization", "Bearer client-a-token")
+    .set("Idempotency-Key", "00000000-0000-4000-8000-000000000210")
+    .send({
+      title: "Rate limit exceeded",
+      objective: "This request should be throttled.",
+      startDate: "2026-03-04",
+    })
+    .expect(429);
+  assert.equal(limited.body.error.code, "ai_rate_limited");
 });
 
 test("agency bootstrap checks the verified UID and rejects additional request fields", async () => {

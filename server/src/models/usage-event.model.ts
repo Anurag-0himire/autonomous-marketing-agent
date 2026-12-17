@@ -11,6 +11,18 @@ export interface UsageMetadata {
   modelVersion?: string;
   region?: string;
   httpStatus?: number;
+  completionStatus?:
+    | "in_progress"
+    | "requires_action"
+    | "completed"
+    | "failed"
+    | "cancelled"
+    | "incomplete"
+    | "budget_exceeded"
+    | "queued"
+    | "idle"
+    | "requires_continuation"
+    | "unknown";
   retryCount?: number;
   durationMs?: number;
   imageCount?: number;

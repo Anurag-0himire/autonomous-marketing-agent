@@ -7,6 +7,12 @@ export type CampaignGenerationState = (typeof CAMPAIGN_GENERATION_STATES)[number
 export const CAMPAIGN_DAY_STATUSES = ["draft", "ready"] as const;
 export type CampaignDayStatus = (typeof CAMPAIGN_DAY_STATUSES)[number];
 
+export interface CampaignPosterCopyRecord {
+  headline?: string;
+  supportingText?: string;
+  ctaText?: string;
+}
+
 export interface CampaignDayRecord {
   _id: Types.ObjectId;
   dayNumber: number;
@@ -21,6 +27,8 @@ export interface CampaignDayRecord {
   suggestedPublishingTime: string;
   status: CampaignDayStatus;
   lastOperationId?: string;
+  currentPosterId?: Types.ObjectId;
+  posterCopy?: CampaignPosterCopyRecord;
 }
 
 export interface CampaignRecord {
@@ -70,6 +78,22 @@ const campaignDaySchema = new Schema<CampaignDayRecord>(
     },
     status: { type: String, enum: CAMPAIGN_DAY_STATUSES, required: true, default: "draft" },
     lastOperationId: { type: String, maxlength: 100 },
+    currentPosterId: {
+      type: Schema.Types.ObjectId,
+      ref: "CampaignPoster",
+      default: undefined,
+    },
+    posterCopy: {
+      type: new Schema<CampaignPosterCopyRecord>(
+        {
+          headline: { type: String, trim: true, minlength: 1, maxlength: 120 },
+          supportingText: { type: String, trim: true, minlength: 1, maxlength: 220 },
+          ctaText: { type: String, trim: true, minlength: 1, maxlength: 36 },
+        },
+        { _id: false, strict: "throw" },
+      ),
+      default: undefined,
+    },
   },
   { versionKey: false },
 );
@@ -104,12 +128,43 @@ const campaignSchema = new Schema<CampaignRecord>(
   { timestamps: true, versionKey: "__v", optimisticConcurrency: true, strict: "throw" },
 );
 
+function containsCurrentPosterAssignment(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(containsCurrentPosterAssignment);
+  if (typeof value !== "object" || value === null) return false;
+  return Object.entries(value).some(([key, child]) =>
+    key.split(".").at(-1) === "currentPosterId" ||
+    containsCurrentPosterAssignment(child),
+  );
+}
+
 campaignSchema.pre("validate", async function () {
   const company = await CompanyModel.findById(this.companyId)
     .select("+setupState")
     .session(this.$session() ?? null);
   if (!company || company.setupState !== "active") {
     this.invalidate("companyId", "Campaigns must belong to an active company.");
+  }
+
+  if (this.days.some((day) => day.currentPosterId)) {
+    const { CampaignPosterModel } = await import("./campaign-poster.model");
+    for (const [index, day] of this.days.entries()) {
+      if (!day.currentPosterId) continue;
+      const poster = await CampaignPosterModel.findOne({
+        _id: day.currentPosterId,
+        companyId: this.companyId,
+        campaignId: this._id,
+        campaignDayId: day._id,
+        status: "ready",
+      })
+        .select("_id")
+        .session(this.$session() ?? null);
+      if (!poster) {
+        this.invalidate(
+          `days.${index}.currentPosterId`,
+          "Current poster must be ready and belong to this campaign day.",
+        );
+      }
+    }
   }
 
   if (this.generationState === "ready") {
@@ -127,6 +182,19 @@ campaignSchema.pre("validate", async function () {
     this.invalidate("days", "Incomplete campaign generations cannot contain daily content.");
   }
 });
+
+const rejectQueryPosterAssignment = function (this: {
+  getUpdate(): unknown;
+}) {
+  if (containsCurrentPosterAssignment(this.getUpdate())) {
+    throw new Error("currentPosterId may only be changed through poster selection services.");
+  }
+};
+
+campaignSchema.pre("updateOne", rejectQueryPosterAssignment);
+campaignSchema.pre("updateMany", rejectQueryPosterAssignment);
+campaignSchema.pre("findOneAndUpdate", rejectQueryPosterAssignment);
+campaignSchema.pre("replaceOne", rejectQueryPosterAssignment);
 
 campaignSchema.index(
   { companyId: 1, createOperationId: 1 },

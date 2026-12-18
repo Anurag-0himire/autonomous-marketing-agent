@@ -102,6 +102,15 @@ const dayUpdateSchema = z
     platform: z.string().trim().min(1).max(80).optional(),
     suggestedPublishingTime: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/).optional(),
     status: z.enum(["draft", "ready"]).optional(),
+    posterCopy: z
+      .object({
+        headline: z.string().trim().min(1).max(120).optional(),
+        supportingText: z.string().trim().min(1).max(220).optional(),
+        ctaText: z.string().trim().min(1).max(36).optional(),
+      })
+      .strict()
+      .refine((value) => Object.keys(value).length > 0)
+      .optional(),
   })
   .strict()
   .refine((value) => Object.keys(value).length > 0, "Provide at least one daily content field to update.");
@@ -133,6 +142,11 @@ export interface SerializedCampaignDay {
   platform: string;
   suggestedPublishingTime: string;
   status: "draft" | "ready";
+  posterCopy?: {
+    headline?: string;
+    supportingText?: string;
+    ctaText?: string;
+  };
 }
 
 export interface SerializedCampaign {
@@ -200,6 +214,17 @@ function serializeDay(day: CampaignDayRecord): SerializedCampaignDay {
     platform: day.platform,
     suggestedPublishingTime: day.suggestedPublishingTime,
     status: day.status,
+    ...(day.posterCopy
+      ? {
+          posterCopy: {
+            ...(day.posterCopy.headline ? { headline: day.posterCopy.headline } : {}),
+            ...(day.posterCopy.supportingText
+              ? { supportingText: day.posterCopy.supportingText }
+              : {}),
+            ...(day.posterCopy.ctaText ? { ctaText: day.posterCopy.ctaText } : {}),
+          },
+        }
+      : {}),
   };
 }
 

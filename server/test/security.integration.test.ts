@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import { after, before, beforeEach, test } from "node:test";
-import { MongoMemoryServer } from "mongodb-memory-server";
+import { Types } from "mongoose";
+import { MongoMemoryReplSet, MongoMemoryServer } from "mongodb-memory-server";
 import request from "supertest";
+import sharp from "sharp";
 import { createApp } from "../src/app";
 import { ROLE_PERMISSIONS } from "../src/authorization/permissions";
 import {
@@ -14,9 +17,11 @@ import { AgencyClientAccessModel } from "../src/models/agency-client-access.mode
 import { AuditLogModel } from "../src/models/audit-log.model";
 import { BrandProfileModel } from "../src/models/brand-profile.model";
 import { CampaignModel } from "../src/models/campaign.model";
+import { CampaignPosterModel } from "../src/models/campaign-poster.model";
 import { CampaignOperationModel } from "../src/models/campaign-operation.model";
 import { CompanyMembershipModel } from "../src/models/company-membership.model";
 import { CompanyModel } from "../src/models/company.model";
+import { PosterVersionCounterModel } from "../src/models/poster-version-counter.model";
 import { UsageEventModel } from "../src/models/usage-event.model";
 import { UserModel } from "../src/models/user.model";
 import { resolveCompanyContext } from "../src/authorization/company-access";
@@ -28,10 +33,19 @@ import {
 } from "../src/integrations/gemini-provider";
 import { AiService } from "../src/services/ai.service";
 import { writeAuditEvent } from "../src/services/audit.service";
+import {
+  allocatePosterVersion,
+  CampaignPosterService,
+  type PosterAssetInput,
+} from "../src/services/campaign-poster.service";
+import { MAX_POSTER_RASTER_BYTES } from "../src/integrations/poster-raster-validation";
+import { runWithTransactionFallback } from "../src/services/mongo-transaction.service";
 import { ensureCompanyMembership } from "../src/services/membership.service";
 import { recordUsageEvent } from "../src/services/usage-recording.service";
-import { InvalidFirebaseTokenError } from "../src/shared/errors";
+import { AppError, InvalidFirebaseTokenError } from "../src/shared/errors";
 import type { TokenVerifier } from "../src/types/auth";
+import type { CompanyContext } from "../src/authorization/company-context";
+import { PosterStorageError, type PosterStorage } from "../src/integrations/poster-storage";
 
 const identities = new Map([
   ["owner-token", { uid: "agency-owner-uid", email: "OWNER@EXAMPLE.COM", name: "Agency Owner" }],
@@ -106,15 +120,31 @@ function validGeneratedDayOutput() {
   });
 }
 
-let mongoServer: MongoMemoryServer;
+async function posterImage(seed: string, width = 64, height = 64): Promise<Buffer> {
+  const color = createHash("sha256").update(seed).digest();
+  return sharp({
+    create: {
+      width,
+      height,
+      channels: 3,
+      background: { r: color[0]!, g: color[1]!, b: color[2]! },
+    },
+  })
+    .png()
+    .toBuffer();
+}
+
+let mongoServer: MongoMemoryReplSet;
 
 async function clearDatabase() {
   await Promise.all([
     AgencyClientAccessModel.deleteMany({}),
     AuditLogModel.deleteMany({}),
     BrandProfileModel.deleteMany({}),
+    CampaignPosterModel.deleteMany({}),
     CampaignOperationModel.deleteMany({}),
     CampaignModel.deleteMany({}),
+    PosterVersionCounterModel.deleteMany({}),
     CompanyMembershipModel.deleteMany({}),
     CompanyModel.deleteMany({}),
     UserModel.deleteMany({}),
@@ -169,8 +199,137 @@ async function seedTenants() {
   return { owner, admin, clientAUser, clientBUser, agency, clientA, clientB };
 }
 
+class MemoryPosterStorage implements PosterStorage {
+  readonly name = "test-memory";
+  readonly files = new Map<string, { bytes: Buffer; mimeType: string }>();
+  putCalls = 0;
+
+  async put(storageKey: string, bytes: Buffer, mimeType: "image/png" | "image/jpeg" | "image/webp") {
+    this.putCalls += 1;
+    if (this.files.has(storageKey)) throw new PosterStorageError("already_exists");
+    this.files.set(storageKey, { bytes: Buffer.from(bytes), mimeType });
+  }
+
+  async read(storageKey: string): Promise<Buffer> {
+    const stored = this.files.get(storageKey);
+    if (!stored) throw new Error("not found");
+    return Buffer.from(stored.bytes);
+  }
+
+  async delete(storageKey: string): Promise<void> {
+    this.files.delete(storageKey);
+  }
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
+class ConcurrentPutPosterStorage extends MemoryPosterStorage {
+  private arrivals = 0;
+  private readonly allArrived = deferred();
+  private readonly releasePuts = deferred();
+
+  async put(
+    storageKey: string,
+    bytes: Buffer,
+    mimeType: "image/png" | "image/jpeg" | "image/webp",
+  ) {
+    this.arrivals += 1;
+    if (this.arrivals === 2) this.allArrived.resolve();
+    await this.releasePuts.promise;
+    return super.put(storageKey, bytes, mimeType);
+  }
+
+  waitForBothPuts() {
+    return this.allArrived.promise;
+  }
+
+  release() {
+    this.releasePuts.resolve();
+  }
+}
+
+class PausedAfterWritePosterStorage extends MemoryPosterStorage {
+  readonly stored = deferred();
+  private readonly releaseWrite = deferred();
+
+  async put(
+    storageKey: string,
+    bytes: Buffer,
+    mimeType: "image/png" | "image/jpeg" | "image/webp",
+  ) {
+    await super.put(storageKey, bytes, mimeType);
+    this.stored.resolve();
+    await this.releaseWrite.promise;
+  }
+
+  release() {
+    this.releaseWrite.resolve();
+  }
+}
+
+async function createPosterTestCampaign(
+  companyId: Types.ObjectId,
+  userId: Types.ObjectId,
+) {
+  const startDate = "2026-03-04";
+  const days = Array.from({ length: 7 }, (_, index) => {
+    const date = new Date(Date.UTC(2026, 2, 4 + index)).toISOString().slice(0, 10);
+    return {
+      _id: new Types.ObjectId(),
+      dayNumber: index + 1,
+      date,
+      objective: `Objective ${index + 1}`,
+      topic: `Topic ${index + 1}`,
+      creativeBrief: `A test creative brief for day ${index + 1}.`,
+      posterPrompt: `A private test prompt for day ${index + 1}.`,
+      caption: `Caption ${index + 1}`,
+      hashtags: [`#Test${index + 1}`],
+      platform: "Instagram",
+      suggestedPublishingTime: "09:30",
+      status: "draft" as const,
+    };
+  });
+  return CampaignModel.create({
+    companyId,
+    createOperationId: randomUUID(),
+    createRequestHash: createHash("sha256").update(randomUUID()).digest("hex"),
+    generationState: "ready",
+    title: "Poster storage test",
+    objective: "Validate poster persistence behavior.",
+    brief: "",
+    startDate,
+    endDate: "2026-03-10",
+    timeZone: "UTC",
+    days,
+    createdBy: userId,
+    updatedBy: userId,
+  });
+}
+
+function posterRequest(
+  campaignId: string,
+  campaignDayId: string,
+  idempotencyKey: string,
+  fingerprint = "a".repeat(64),
+) {
+  return {
+    campaignId,
+    campaignDayId,
+    idempotencyKey,
+    requestFingerprint: fingerprint,
+    provider: "local-mflux",
+    model: "test-model",
+  };
+}
+
 before(async () => {
-  mongoServer = await MongoMemoryServer.create();
+  mongoServer = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
   await connectDatabase(mongoServer.getUri());
 });
 
@@ -1920,6 +2079,780 @@ test("audit metadata rejects credential-like fields", async () => {
     }),
     /Sensitive values are not allowed/,
   );
+});
+
+test("campaign days without a current poster remain valid and unchanged", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+
+  assert.equal(campaign.days.length, 7);
+  assert.equal(campaign.days[0]!.currentPosterId, undefined);
+  assert.equal(campaign.days[0]!.posterCopy, undefined);
+  assert.equal((await CampaignModel.findById(campaign.id))?.days[0]?.currentPosterId, undefined);
+});
+
+test("campaign-day poster copy is optional, validated, and does not change legacy days", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const day = campaign.days[0]!;
+
+  const updated = await request(app)
+    .patch(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${day._id}`)
+    .set("Authorization", "Bearer client-a-token")
+    .send({
+      posterCopy: {
+        headline: "Approved headline",
+        supportingText: "Exact supporting copy.",
+        ctaText: "Learn more",
+      },
+    })
+    .expect(200);
+  assert.deepEqual(updated.body.data.days[0].posterCopy, {
+    headline: "Approved headline",
+    supportingText: "Exact supporting copy.",
+    ctaText: "Learn more",
+  });
+
+  await request(app)
+    .patch(`/api/companies/${clientA.id}/campaigns/${campaign.id}/days/${day._id}`)
+    .set("Authorization", "Bearer client-a-token")
+    .send({ posterCopy: { headline: "h".repeat(121) } })
+    .expect(400);
+
+  const persisted = await CampaignModel.findById(campaign.id);
+  assert.equal(persisted?.days[0]?.posterCopy?.headline, "Approved headline");
+  assert.equal(persisted?.days[0]?.posterCopy?.supportingText, "Exact supporting copy.");
+  assert.equal(persisted?.days[0]?.posterCopy?.ctaText, "Learn more");
+  assert.equal(persisted?.days[1]?.posterCopy, undefined);
+});
+
+test("poster operations are tenant-scoped and reject mismatched campaign-day references", async () => {
+  const { clientA, clientB, clientAUser, clientBUser } = await seedTenants();
+  const campaignA = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const campaignB = await createPosterTestCampaign(clientB._id, clientBUser._id);
+  const contextA = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const contextB = await resolveCompanyContext({ user: clientBUser }, clientB.id);
+  const service = new CampaignPosterService(new MemoryPosterStorage());
+  const dayA = campaignA.days[0]!;
+  const dayB = campaignB.days[0]!;
+  const queued = await service.reserveGeneration(
+    contextA,
+    posterRequest(campaignA.id, dayA._id.toString(), randomUUID()),
+    clientAUser.id,
+  );
+
+  await assert.rejects(
+    service.reserveGeneration(
+      contextB,
+      posterRequest(campaignA.id, dayA._id.toString(), randomUUID()),
+      clientBUser.id,
+    ),
+    (error: unknown) => error instanceof AppError && error.statusCode === 403,
+  );
+  await assert.rejects(
+    service.reserveGeneration(
+      contextA,
+      posterRequest(campaignA.id, dayB._id.toString(), randomUUID()),
+      clientAUser.id,
+    ),
+    (error: unknown) => error instanceof AppError && error.statusCode === 404,
+  );
+  await assert.rejects(
+    service.getPoster(contextB, campaignA.id, dayA._id.toString(), queued.id),
+    (error: unknown) => error instanceof AppError && error.statusCode === 404,
+  );
+  await assert.rejects(
+    CampaignPosterModel.create({
+      companyId: clientA._id,
+      campaignId: campaignA._id,
+      campaignDayId: dayB._id,
+      version: 1,
+      status: "queued",
+      provider: "local-mflux",
+      model: "test-model",
+      storageKey: randomUUID(),
+      createdBy: clientAUser._id,
+      idempotencyKey: randomUUID(),
+      requestHash: "a".repeat(64),
+      activeGeneration: true,
+    }),
+  );
+});
+
+test("poster operation idempotency returns matching work and rejects conflicting reuse", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const service = new CampaignPosterService(new MemoryPosterStorage());
+  const dayId = campaign.days[0]!._id.toString();
+  const idempotencyKey = randomUUID();
+  const input = posterRequest(campaign.id, dayId, idempotencyKey);
+  const first = await service.reserveGeneration(context, input, clientAUser.id);
+  const retry = await service.reserveGeneration(context, input, clientAUser.id);
+
+  assert.equal(retry.id, first.id);
+  assert.equal(retry.version, first.version);
+  await assert.rejects(
+    service.reserveGeneration(
+      context,
+      posterRequest(campaign.id, dayId, idempotencyKey, "b".repeat(64)),
+      clientAUser.id,
+    ),
+    (error: unknown) =>
+      error instanceof AppError && error.code === "poster_idempotency_conflict",
+  );
+  assert.equal(
+    await CampaignPosterModel.countDocuments({
+      companyId: clientA._id,
+      campaignId: campaign._id,
+      campaignDayId: campaign.days[0]!._id,
+    }),
+    1,
+  );
+});
+
+test("concurrent reservations with one idempotency key return the same poster", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const service = new CampaignPosterService(new MemoryPosterStorage());
+  const input = posterRequest(
+    campaign.id,
+    campaign.days[0]!._id.toString(),
+    randomUUID(),
+  );
+  await Promise.all([CampaignPosterModel.init(), PosterVersionCounterModel.init()]);
+
+  const results = await Promise.all([
+    service.reserveGeneration(context, input, clientAUser.id),
+    service.reserveGeneration(context, input, clientAUser.id),
+  ]);
+
+  assert.equal(results[0]!.id, results[1]!.id);
+  assert.equal(results[0]!.version, results[1]!.version);
+  assert.equal(
+    await CampaignPosterModel.countDocuments({
+      companyId: clientA._id,
+      idempotencyKey: input.idempotencyKey,
+    }),
+    1,
+  );
+});
+
+test("poster version counters allocate unique increasing versions concurrently", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  await Promise.all([PosterVersionCounterModel.init(), CampaignPosterModel.init()]);
+  const versions = await Promise.all(
+    Array.from({ length: 10 }, () =>
+      allocatePosterVersion(clientA._id, campaign._id, campaign.days[0]!._id),
+    ),
+  );
+
+  assert.deepEqual(versions.slice().sort((left, right) => left - right), [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10,
+  ]);
+});
+
+test("only one active poster generation can be reserved for a campaign day", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const service = new CampaignPosterService(new MemoryPosterStorage());
+  const dayId = campaign.days[0]!._id.toString();
+  const results = await Promise.allSettled([
+    service.reserveGeneration(context, posterRequest(campaign.id, dayId, randomUUID()), clientAUser.id),
+    service.reserveGeneration(context, posterRequest(campaign.id, dayId, randomUUID(), "b".repeat(64)), clientAUser.id),
+  ]);
+
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  const rejected = results.find((result) => result.status === "rejected");
+  assert.ok(rejected?.status === "rejected");
+  assert.ok(rejected.reason instanceof AppError);
+  assert.equal(rejected.reason.statusCode, 409);
+  assert.equal(
+    await CampaignPosterModel.countDocuments({
+      companyId: clientA._id,
+      campaignId: campaign._id,
+      campaignDayId: campaign.days[0]!._id,
+      activeGeneration: true,
+    }),
+    1,
+  );
+});
+
+test("poster selection requires ready status and failed regeneration preserves the current poster", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const storage = new MemoryPosterStorage();
+  const service = new CampaignPosterService(storage);
+  const dayId = campaign.days[0]!._id.toString();
+  const firstQueued = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID()),
+    clientAUser.id,
+  );
+  await assert.rejects(
+    service.selectReadyPoster(context, campaign.id, dayId, firstQueued.id, clientAUser.id),
+    (error: unknown) => error instanceof AppError && error.statusCode === 404,
+  );
+
+  await service.markGenerating(context, firstQueued.id);
+  const firstReady = await service.completeGeneration(context, firstQueued.id, {
+    bytes: await posterImage("test-only-image-bytes"),
+    mimeType: "image/png",
+    width: 64,
+    height: 64,
+  });
+  let savedCampaign = await CampaignModel.findById(campaign.id);
+  assert.equal(savedCampaign?.days[0]?.currentPosterId?.toString(), firstReady.id);
+  const readAsset = await service.readReadyAsset(context, campaign.id, dayId, firstReady.id);
+  assert.deepEqual(readAsset.bytes, await posterImage("test-only-image-bytes"));
+  assert.equal(readAsset.mimeType, "image/png");
+
+  const secondQueued = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID(), "c".repeat(64)),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, secondQueued.id);
+  const failed = await service.markFailed(context, secondQueued.id, "generation_failed");
+  savedCampaign = await CampaignModel.findById(campaign.id);
+
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.failureCode, "generation_failed");
+  assert.equal(savedCampaign?.days[0]?.currentPosterId?.toString(), firstReady.id);
+  const failedDocument = await CampaignPosterModel.findById(secondQueued.id).select("+storageKey");
+  assert.ok(failedDocument?.storageKey);
+  assert.equal(storage.files.has(failedDocument.storageKey), false);
+  const failureAudit = await AuditLogModel.findOne({
+    companyId: clientA._id,
+    action: "campaign_poster_failed",
+    resourceId: secondQueued.id,
+  });
+  assert.equal(failureAudit?.metadata.failureCode, "generation_failed");
+  assert.equal(JSON.stringify(failureAudit?.metadata).includes("test-only-image-bytes"), false);
+  assert.equal(JSON.stringify(failureAudit?.metadata).includes("private test prompt"), false);
+});
+
+test("poster completion preserves a later explicit selection", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const service = new CampaignPosterService(new MemoryPosterStorage());
+  const dayId = campaign.days[0]!._id.toString();
+  const first = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID()),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, first.id);
+  await service.completeGeneration(context, first.id, {
+    bytes: await posterImage("first-image"),
+    mimeType: "image/png",
+    width: 64,
+    height: 64,
+  });
+
+  const second = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID(), "d".repeat(64)),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, second.id);
+  const secondReady = await service.completeGeneration(context, second.id, {
+    bytes: await posterImage("second-image"),
+    mimeType: "image/png",
+    width: 64,
+    height: 64,
+  });
+
+  const third = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID(), "e".repeat(64)),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, third.id);
+  await service.selectReadyPoster(context, campaign.id, dayId, first.id, clientAUser.id);
+  await service.completeGeneration(context, third.id, {
+    bytes: await posterImage("third-image"),
+    mimeType: "image/png",
+    width: 64,
+    height: 64,
+  });
+  const savedCampaign = await CampaignModel.findById(campaign.id);
+  assert.equal(savedCampaign?.days[0]?.currentPosterId?.toString(), first.id);
+  assert.notEqual(savedCampaign?.days[0]?.currentPosterId?.toString(), secondReady.id);
+});
+
+test("two concurrent completions with the same stored asset return the persisted ready poster", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const storage = new ConcurrentPutPosterStorage();
+  const service = new CampaignPosterService(storage);
+  const dayId = campaign.days[0]!._id.toString();
+  const queued = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID()),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, queued.id);
+  const asset = {
+    bytes: await posterImage("same image bytes"),
+    mimeType: "image/png" as const,
+    width: 64,
+    height: 64,
+  };
+
+  const first = service.completeGeneration(context, queued.id, asset);
+  const second = service.completeGeneration(context, queued.id, asset);
+  await storage.waitForBothPuts();
+  storage.release();
+  const results = await Promise.all([first, second]);
+
+  assert.deepEqual(results.map((result) => result.status), ["ready", "ready"]);
+  assert.equal(results[0]!.id, results[1]!.id);
+  const savedCampaign = await CampaignModel.findById(campaign.id);
+  assert.equal(savedCampaign?.days[0]?.currentPosterId?.toString(), queued.id);
+  assert.equal(storage.files.size, 1);
+});
+
+test("a completion that loses to markFailed cannot replace the current poster or delete its asset", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const storage = new MemoryPosterStorage();
+  const service = new CampaignPosterService(storage);
+  const dayId = campaign.days[0]!._id.toString();
+  const first = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID()),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, first.id);
+  const ready = await service.completeGeneration(context, first.id, {
+    bytes: await posterImage("previous successful image"),
+    mimeType: "image/png",
+    width: 64,
+    height: 64,
+  });
+
+  const second = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID(), "f".repeat(64)),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, second.id);
+  const racingStorage = new PausedAfterWritePosterStorage();
+  const completion = new CampaignPosterService(racingStorage).completeGeneration(context, second.id, {
+    bytes: await posterImage("racing image"),
+    mimeType: "image/png",
+    width: 64,
+    height: 64,
+  });
+  await racingStorage.stored.promise;
+  await service.markFailed(context, second.id, "generation_failed");
+  racingStorage.release();
+
+  await assert.rejects(
+    completion,
+    (error: unknown) =>
+      error instanceof AppError && error.code === "poster_state_conflict",
+  );
+  const savedCampaign = await CampaignModel.findById(campaign.id);
+  const failed = await CampaignPosterModel.findById(second.id);
+  assert.equal(savedCampaign?.days[0]?.currentPosterId?.toString(), ready.id);
+  assert.equal(failed?.status, "failed");
+  assert.equal(racingStorage.files.size, 0);
+});
+
+test("completion retry verifies and reuses an existing matching storage asset", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const storage = new MemoryPosterStorage();
+  const service = new CampaignPosterService(storage);
+  const queued = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, campaign.days[0]!._id.toString(), randomUUID()),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, queued.id);
+  const document = await CampaignPosterModel.findById(queued.id).select("+storageKey");
+  assert.ok(document?.storageKey);
+  const asset = {
+    bytes: await posterImage("already stored image bytes"),
+    mimeType: "image/png" as const,
+    width: 64,
+    height: 64,
+  };
+  await storage.put(document.storageKey, asset.bytes, asset.mimeType);
+
+  const result = await service.completeGeneration(context, queued.id, asset);
+
+  assert.equal(result.status, "ready");
+  assert.deepEqual(storage.files.get(document.storageKey)?.bytes, asset.bytes);
+  assert.equal(
+    (await CampaignModel.findById(campaign.id))?.days[0]?.currentPosterId?.toString(),
+    queued.id,
+  );
+});
+
+test("completion does not overwrite a different existing asset", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const storage = new MemoryPosterStorage();
+  const service = new CampaignPosterService(storage);
+  const queued = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, campaign.days[0]!._id.toString(), randomUUID()),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, queued.id);
+  const document = await CampaignPosterModel.findById(queued.id).select("+storageKey");
+  assert.ok(document?.storageKey);
+  const original = await posterImage("original stored image");
+  await storage.put(document.storageKey, original, "image/png");
+
+  await assert.rejects(
+    service.completeGeneration(context, queued.id, {
+      bytes: await posterImage("different retry image"),
+      mimeType: "image/png",
+      width: 64,
+      height: 64,
+    }),
+    (error: unknown) =>
+      error instanceof AppError && error.code === "poster_asset_conflict",
+  );
+
+  assert.deepEqual(storage.files.get(document.storageKey)?.bytes, original);
+  assert.equal((await CampaignPosterModel.findById(queued.id))?.status, "generating");
+});
+
+test("poster composition metadata persists only with successful finalization", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const day = campaign.days[0]!;
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const service = new CampaignPosterService(new MemoryPosterStorage());
+  const queued = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, day._id.toString(), randomUUID()),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, queued.id);
+  const brandProfileUpdatedAt = new Date("2026-02-01T00:00:00.000Z");
+  const ready = await service.completeGeneration(context, queued.id, {
+    bytes: await posterImage("composed-poster", 1080, 1350),
+    mimeType: "image/png",
+    width: 1080,
+    height: 1350,
+    composition: {
+      layoutId: "portrait-editorial-v1",
+      compositionVersion: "1.0.0",
+      outputAspectRatio: "4:5",
+      brandProfileUpdatedAt,
+    },
+  });
+
+  assert.equal(ready.status, "ready");
+  assert.equal(ready.layoutId, "portrait-editorial-v1");
+  assert.equal(ready.compositionVersion, "1.0.0");
+  assert.equal(ready.outputAspectRatio, "4:5");
+  assert.equal(ready.brandProfileUpdatedAt, brandProfileUpdatedAt.toISOString());
+  const persisted = await CampaignPosterModel.findById(queued.id);
+  assert.equal(persisted?.status, "ready");
+  assert.equal(persisted?.layoutId, "portrait-editorial-v1");
+  assert.equal(persisted?.outputAspectRatio, "4:5");
+});
+
+test("failed completion preserves the previously selected successful poster", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const workingStorage = new MemoryPosterStorage();
+  const service = new CampaignPosterService(workingStorage);
+  const dayId = campaign.days[0]!._id.toString();
+  const first = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID()),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, first.id);
+  const ready = await service.completeGeneration(context, first.id, {
+    bytes: await posterImage("existing selected image"),
+    mimeType: "image/png",
+    width: 64,
+    height: 64,
+  });
+  const second = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID(), "a".repeat(63) + "b"),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, second.id);
+  const failingStorage: PosterStorage = {
+    name: "failing-test",
+    async put() {
+      throw new PosterStorageError("storage_unavailable");
+    },
+    async read() {
+      throw new PosterStorageError("not_found");
+    },
+    async delete() {},
+  };
+
+  await assert.rejects(
+    new CampaignPosterService(failingStorage).completeGeneration(context, second.id, {
+      bytes: await posterImage("failing image"),
+      mimeType: "image/png",
+      width: 64,
+      height: 64,
+    }),
+    (error: unknown) => error instanceof AppError && error.code === "poster_storage_unavailable",
+  );
+  assert.equal((await CampaignPosterModel.findById(second.id))?.status, "failed");
+  assert.equal(
+    (await CampaignModel.findById(campaign.id))?.days[0]?.currentPosterId?.toString(),
+    ready.id,
+  );
+});
+
+test("completion rejects invalid raster data before storage and preserves the selected poster", async () => {
+  const { clientA, clientAUser } = await seedTenants();
+  const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const storage = new MemoryPosterStorage();
+  const service = new CampaignPosterService(storage);
+  const dayId = campaign.days[0]!._id.toString();
+  const current = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID()),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, current.id);
+  const ready = await service.completeGeneration(context, current.id, {
+    bytes: await posterImage("selected image"),
+    mimeType: "image/png",
+    width: 64,
+    height: 64,
+  });
+  const candidate = await service.reserveGeneration(
+    context,
+    posterRequest(campaign.id, dayId, randomUUID(), "9".repeat(64)),
+    clientAUser.id,
+  );
+  await service.markGenerating(context, candidate.id);
+  const validPng = await posterImage("validation fixtures");
+  const invalidAssets: PosterAssetInput[] = [
+    {
+      bytes: Buffer.from("not an image"),
+      mimeType: "image/png",
+      width: 64,
+      height: 64,
+    },
+    {
+      bytes: validPng,
+      mimeType: "image/jpeg",
+      width: 64,
+      height: 64,
+    },
+    {
+      bytes: validPng,
+      mimeType: "image/png",
+      width: 63,
+      height: 64,
+    },
+    {
+      bytes: Buffer.alloc(MAX_POSTER_RASTER_BYTES + 1),
+      mimeType: "image/png",
+      width: 64,
+      height: 64,
+    },
+  ];
+  const putCallsBeforeValidation = storage.putCalls;
+
+  for (const asset of invalidAssets) {
+    await assert.rejects(
+      service.completeGeneration(context, candidate.id, asset),
+      (error: unknown) =>
+        error instanceof AppError && error.code === "invalid_poster_asset",
+    );
+    assert.equal((await CampaignPosterModel.findById(candidate.id))?.status, "generating");
+    assert.equal(
+      (await CampaignModel.findById(campaign.id))?.days[0]?.currentPosterId?.toString(),
+      ready.id,
+    );
+  }
+
+  assert.equal(storage.putCalls, putCallsBeforeValidation);
+  assert.equal(storage.files.size, 1);
+});
+
+test("campaign currentPosterId rejects cross-tenant and non-ready poster references", async () => {
+  const { clientA, clientB, clientAUser, clientBUser } = await seedTenants();
+  const campaignA = await createPosterTestCampaign(clientA._id, clientAUser._id);
+  const campaignB = await createPosterTestCampaign(clientB._id, clientBUser._id);
+  const makePoster = (overrides: Record<string, unknown>) =>
+    CampaignPosterModel.create({
+      companyId: clientB._id,
+      campaignId: campaignB._id,
+      campaignDayId: campaignB.days[0]!._id,
+      version: 1,
+      status: "ready",
+      provider: "local-mflux",
+      model: "test-model",
+      storageKey: randomUUID(),
+      mimeType: "image/png",
+      width: 64,
+      height: 64,
+      createdBy: clientBUser._id,
+      idempotencyKey: randomUUID(),
+      requestHash: "b".repeat(64),
+      activeGeneration: false,
+      ...overrides,
+    });
+  const crossTenantReady = await makePoster({});
+  const aDay = campaignA.days[0]!;
+  aDay.currentPosterId = crossTenantReady._id;
+  await assert.rejects(campaignA.save(), /Current poster must be ready/);
+
+  const contextA = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+  const localQueued = await new CampaignPosterService(new MemoryPosterStorage()).reserveGeneration(
+    contextA,
+    posterRequest(campaignA.id, aDay._id.toString(), randomUUID()),
+    clientAUser.id,
+  );
+  aDay.currentPosterId = new Types.ObjectId(localQueued.id);
+  await assert.rejects(campaignA.save(), /Current poster must be ready/);
+  await assert.rejects(
+    CampaignModel.updateOne(
+      { _id: campaignA._id },
+      { $set: { "days.0.currentPosterId": crossTenantReady._id } },
+    ),
+    /currentPosterId may only be changed/,
+  );
+});
+
+test("transaction fallback only retries the exact standalone unsupported-transaction message", async () => {
+  const unsupported = Object.assign(new Error("wrapped transaction error"), {
+    originalError: Object.assign(
+      new Error("Transaction numbers are only allowed on a replica set member or mongos"),
+      { code: 20, codeName: "IllegalOperation" },
+    ),
+  });
+  let unsupportedCalls = 0;
+  const fallbackResult = await runWithTransactionFallback(async (session) => {
+    unsupportedCalls += 1;
+    if (session) throw unsupported;
+    return "fallback";
+  });
+  assert.equal(fallbackResult, "fallback");
+  assert.equal(unsupportedCalls, 2);
+
+  const unrelatedIllegalOperation = Object.assign(new Error("unrelated wrapper"), {
+    errorResponse: {
+      originalError: {
+        code: 20,
+        codeName: "IllegalOperation",
+        errmsg: "This operation is not allowed in the current state.",
+      },
+    },
+  });
+  let unrelatedCalls = 0;
+  await assert.rejects(
+    runWithTransactionFallback(async (session) => {
+      unrelatedCalls += 1;
+      if (session) throw unrelatedIllegalOperation;
+      return "must not retry";
+    }),
+    (error: unknown) => error === unrelatedIllegalOperation,
+  );
+  assert.equal(unrelatedCalls, 1);
+
+  const databaseError = Object.assign(new Error("database write failed"), { code: 11000 });
+  let databaseErrorCalls = 0;
+  await assert.rejects(
+    runWithTransactionFallback(async () => {
+      databaseErrorCalls += 1;
+      throw databaseError;
+    }),
+    (error: unknown) => error === databaseError,
+  );
+  assert.equal(databaseErrorCalls, 1);
+});
+
+test("standalone finalization failure preserves the previous current poster", async () => {
+  const replicaSetUri = mongoServer.getUri();
+  await closeDatabase();
+  const standalone = await MongoMemoryServer.create();
+  try {
+    await connectDatabase(standalone.getUri());
+    await clearDatabase();
+    const { clientA, clientAUser } = await seedTenants();
+    const campaign = await createPosterTestCampaign(clientA._id, clientAUser._id);
+    const day = campaign.days[0]!;
+    const currentPoster = await CampaignPosterModel.create({
+      companyId: clientA._id,
+      campaignId: campaign._id,
+      campaignDayId: day._id,
+      version: 1,
+      status: "ready",
+      provider: "local-mflux",
+      model: "test-model",
+      storageKey: randomUUID(),
+      mimeType: "image/png",
+      width: 64,
+      height: 64,
+      createdBy: clientAUser._id,
+      idempotencyKey: randomUUID(),
+      requestHash: "c".repeat(64),
+      activeGeneration: false,
+    });
+    day.currentPosterId = currentPoster._id;
+    await campaign.save();
+
+    const context = await resolveCompanyContext({ user: clientAUser }, clientA.id);
+    const pending = await CampaignPosterModel.create({
+      companyId: clientA._id,
+      campaignId: campaign._id,
+      campaignDayId: day._id,
+      version: 2,
+      status: "generating",
+      provider: "local-mflux",
+      model: "test-model",
+      storageKey: randomUUID(),
+      createdBy: clientAUser._id,
+      idempotencyKey: randomUUID(),
+      requestHash: "d".repeat(64),
+      activeGeneration: true,
+    });
+    const storage = new MemoryPosterStorage();
+
+    await assert.rejects(
+      new CampaignPosterService(storage).completeGeneration(context, pending.id, {
+        bytes: await posterImage("standalone test image"),
+        mimeType: "image/png",
+        width: 64,
+        height: 64,
+      }),
+      (error: unknown) =>
+        error instanceof AppError && error.code === "poster_operation_unavailable",
+    );
+    assert.equal((await CampaignPosterModel.findById(pending.id))?.status, "failed");
+    assert.equal(
+      (await CampaignModel.findById(campaign.id))?.days[0]?.currentPosterId?.toString(),
+      currentPoster.id,
+    );
+    assert.equal(storage.files.size, 0);
+  } finally {
+    await closeDatabase();
+    await standalone.stop();
+    await connectDatabase(replicaSetUri);
+  }
 });
 
 test("database connection failures do not report readiness", async () => {

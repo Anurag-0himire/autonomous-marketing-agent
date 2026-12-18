@@ -27,3 +27,5 @@ npm-debug.log*
 !.env.example
 server/serviceAccountK.json
 server/secrets/
+.agentx-private-posters/
+server/private-posters/

@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import dotenv from "dotenv";
 import { z } from "zod";
 
@@ -8,6 +8,8 @@ const optionalValue = z.preprocess(
   (value) => (typeof value === "string" && value.trim() === "" ? undefined : value),
   z.string().trim().optional(),
 );
+
+export const posterStorageProviderSchema = z.enum(["disabled", "local"]).default("disabled");
 
 const envSchema = z
   .object({
@@ -35,6 +37,27 @@ const envSchema = z
       (value) => !value || /^[A-Za-z0-9._-]{1,80}$/.test(value),
       "Must be a valid Gemini model identifier of at most 80 characters",
     ),
+    IMAGE_GENERATION_PROVIDER: z.enum(["disabled", "local-mflux"]).default("disabled"),
+    MFLUX_EXECUTABLE_PATH: optionalValue.refine(
+      (value) => !value || isAbsolute(value),
+      "Must be an absolute executable path",
+    ),
+    MFLUX_MODEL: optionalValue.refine(
+      (value) => !value || /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(value),
+      "Must be a model repository identifier",
+    ),
+    MFLUX_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(600_000).default(180_000),
+    MFLUX_MAX_OUTPUT_BYTES: z.coerce
+      .number()
+      .int()
+      .min(1_024)
+      .max(100_000_000)
+      .default(20_000_000),
+    POSTER_STORAGE_PROVIDER: posterStorageProviderSchema,
+    POSTER_LOCAL_STORAGE_ROOT: optionalValue.refine(
+      (value) => !value || isAbsolute(value),
+      "Must be an absolute private storage directory",
+    ),
     INITIAL_AGENCY_NAME: optionalValue,
     INITIAL_AGENCY_SLUG: optionalValue,
     INITIAL_AGENCY_OWNER_FIREBASE_UID: optionalValue,
@@ -44,6 +67,47 @@ const envSchema = z
       .transform((value) => value === "true"),
   })
   .superRefine((config, context) => {
+    if (config.IMAGE_GENERATION_PROVIDER === "local-mflux") {
+      if (config.NODE_ENV === "production") {
+        context.addIssue({
+          code: "custom",
+          path: ["IMAGE_GENERATION_PROVIDER"],
+          message: "Local MFLUX image generation is disabled in production",
+        });
+      }
+      if (!config.MFLUX_EXECUTABLE_PATH) {
+        context.addIssue({
+          code: "custom",
+          path: ["MFLUX_EXECUTABLE_PATH"],
+          message: "An absolute MFLUX executable path is required for the local provider",
+        });
+      }
+      if (!config.MFLUX_MODEL) {
+        context.addIssue({
+          code: "custom",
+          path: ["MFLUX_MODEL"],
+          message: "A model repository identifier is required for the local provider",
+        });
+      }
+    }
+
+    if (config.POSTER_STORAGE_PROVIDER === "local") {
+      if (config.NODE_ENV === "production") {
+        context.addIssue({
+          code: "custom",
+          path: ["POSTER_STORAGE_PROVIDER"],
+          message: "Local poster storage is disabled in production",
+        });
+      }
+      if (!config.POSTER_LOCAL_STORAGE_ROOT) {
+        context.addIssue({
+          code: "custom",
+          path: ["POSTER_LOCAL_STORAGE_ROOT"],
+          message: "An absolute private storage directory is required for local poster storage",
+        });
+      }
+    }
+
     for (const origin of config.CORS_ORIGIN) {
       try {
         const parsedOrigin = new URL(origin);
